@@ -22,7 +22,7 @@ A extração de conhecimento a partir de grandes acervos bibliométricos é fund
 A realização de consultas analíticas e a construção de redes relacionais de grafos (ex: *"encontrar todos os coautores de um pesquisador"*) diretamente sobre arquivos JSON semiestruturados acarreta:
 * **Gargalo severo de I/O:** Necessidade de desserializar arquivos inteiros linha por linha na memória RAM;
 * **Fricção Estrutural:** Risco constante de estouro de memória (*Out-Of-Memory - OOM*) ao quebrar matrizes aninhadas em tempo de consulta;
-* **Latência Proibitiva para a Web:** Consultas simples chegam a levar **~29 segundos**, inviabilizando a renderização fluida de aplicações web em tempo real.
+* **Latência Elevada na Camada Bruta:** Consultas analíticas diretas sobre JSONL bruto exigem varredura integral de árvores aninhadas (**8,08 s** no benchmark oficial com 100 mil obras), penalizando aplicações web interativas.
 
 ### A Solução Implementada:
 Este projeto implementa um pipeline escalável sob a **Arquitetura Medallion** no ecossistema de nuvem do **Databricks** (Apache Spark e Delta Lake / Unity Catalog), convertendo dados brutos do OpenAlex em **estruturas colunares otimizadas de Vértices e Arestas** (Camada Ouro) prontas para o consumo analítico de grafos.
@@ -79,17 +79,17 @@ flowchart TD
 
 ## 📊 3. Resultados Experimentais e Benchmarks
 
-O pipeline foi estressado contra uma base de **100.000 artigos científicos** de Inteligência Artificial para avaliar o ganho de eficiência da arquitetura Medallion frente à consulta em dados semiestruturados brutos:
+O snapshot oficial do TCC foi validado contra uma carga de **100.000 registros brutos** de artigos científicos de Inteligência Artificial (20 micro-lotes de 5.000 registros em `748,9 s`), consolidados após deduplicação em **`91.866` trabalhos únicos** e **`192.136` autores** (**`284.002` vértices** e **`2.319.819` arestas**, com `6/6` asserções `PASSED` em `gold_auditoria_qualidade`):
 
 | Métrica Avaliada | Camada Bronze (JSON Bruto) | Camada Ouro (Delta / Grafos) | Impacto / Ganho |
 | :--- | :---: | :---: | :---: |
-| **Tempo de Execução (Latência)** | **28,76 s** | **3,11 s** | **9,24x mais rápido (-89,2%)** |
+| **Tempo de Execução (Latência)** | **8,08 s** | **1,23 s** | **6,58x mais rápido (-84,8%)** |
 | **Integridade dos Resultados** | 106 coautores | 106 coautores | **100% de paridade e precisão** |
-| **Mecanismo de Acesso** | Varredura de árvore JSON (*exists*) | Junção Colunar Indexada (*JOIN*) | Poda drástica de I/O (*Column Pruning*) |
-| **Taxa Média de Ingestão** | ~138 reg/s estável | — | Micro-lotes de 5.000 reg/lote |
-| **Total de Registros Processados** | 100.000 trabalhos | — | Amostragem representativa de IA |
+| **Mecanismo de Acesso** | Varredura de árvore JSON (*exists*) | Junção Colunar Indexada (*JOIN* + *Z-Order*) | Poda drástica de I/O (*Data Skipping*) |
+| **Vazão Média de Ingestão** | **133,5 reg/s** (`115,7–152,9 reg/s` por lote) | — | 20 micro-lotes de 5.000 reg/lote em `748,9 s` |
+| **Volumetria Consolidada** | 100.000 registros brutos | **284.002 vértices / 2.319.819 arestas** | 91.866 obras únicas e 192.136 autores |
 
-> **Conclusão Técnica:** A transferência da complexidade computacional para a etapa de engenharia (persistência em Delta Lake colunar) reduziu o tempo de recuperação estrutural em quase 90%, viabilizando renderizações interativas em tempo real.
+> **Conclusão Técnica:** A transferência da complexidade computacional para a etapa de engenharia (persistência em Delta Lake colunar com `ZORDER BY`) reduziu o tempo de recuperação estrutural em **84,8%** (`6,58x` mais rápido), mantendo 100% de paridade analítica para consultas de coautoria.
 
 ---
 
@@ -100,21 +100,21 @@ O fluxo de processamento está modularizado em notebooks sequenciais encadeados 
 | Notebook | Camada | Descrição Técnica |
 | :--- | :---: | :--- |
 | [`00_exploracao_amostra.ipynb`](./00_exploracao_amostra.ipynb) | Laboratório | Inspeção da API REST do OpenAlex, teste de schema e definição de parâmetros de extração. |
-| [`01_ingestao_bronze.ipynb`](./01_ingestao_bronze.ipynb) | **Bronze** | Extração em micro-lotes de 5k registros com paginação via cursor, expurgo do índice invertido, gravação em Volume Unity Catalog e persistência na tabela Delta `bronze_openalex`. |
-| [`02_transformacao_prata_autores.ipynb`](./02_transformacao_prata_autores.ipynb) | **Prata** | Desaninhamento da matriz hierárquica `authorships` via `explode()`, tipagem, deduplicação e gravação na tabela `silver_authors_flattened`. |
+| [`01_ingestao_bronze.ipynb`](./01_ingestao_bronze.ipynb) | **Bronze** | Extração em micro-lotes de 5k registros com paginação via cursor (`133,5 reg/s`), expurgo do índice invertido, gravação em Volume Unity Catalog (`/Volumes/.../bronze_volume/raw_openalex`) e persistência na tabela Delta `bronze_openalex`. |
+| [`02_transformacao_prata_autores.ipynb`](./02_transformacao_prata_autores.ipynb) | **Prata** | Desaninhamento da matriz hierárquica `authorships` via `explode()`, tipagem (`work_id`, `author_id`, `author_name`, `author_position`), deduplicação e gravação na tabela `silver_authors_flattened`. |
 | [`02_transformacao_prata_citacoes.ipynb`](./02_transformacao_prata_citacoes.ipynb) | **Prata** | Desaninhamento do array `referenced_works`, expurgo de nulos e gravação na tabela relacional `silver_citations_flattened`. |
-| [`03_transformacao_ouro.ipynb`](./03_transformacao_ouro.ipynb) | **Ouro** | Consolidação do modelo matemático de redes: geração de `gold_vertices` (`Trabalho` e `Autor`) e `gold_arestas` (`Autoria` e `Citação`) com cálculo de peso de adjacência. |
-| [`04_data_quality_ouro.ipynb`](./04_data_quality_ouro.ipynb) | **Qualidade** | Asserções automatizadas via Spark SQL: validação de nulidade de chaves primárias, unicidade de IDs e teste de integridade referencial via *Left Anti Join*. |
-| [`05_testes_performance_telemetria.ipynb`](./05_testes_performance_telemetria.ipynb) | **Telemetria** | Benchmark comparativo de latência de leitura (JSON bruto na Bronze vs. Grafo colunar na Ouro) com limpeza de cache do Spark. |
-| [`06_analise_e_visualizacao_grafos.ipynb`](./06_analise_e_visualizacao_grafos.ipynb) | **Visualização** | Projeção da rede de coautoria ponderada ($Autor \leftrightarrow Autor$), identificação de hubs de IA, detecção de comunidades via algoritmo de Louvain e renderização interativa na web com Vis.js (`displayHTML`). |
+| [`03_transformacao_ouro.ipynb`](./03_transformacao_ouro.ipynb) | **Ouro** | Consolidação do modelo matemático de redes: geração de `gold_vertices` (`Trabalho` e `Autor`) e `gold_arestas` (`Autoria` e `Citação`) com cálculo de peso de adjacência e otimização física (`OPTIMIZE ... ZORDER BY`). |
+| [`04_data_quality_ouro.ipynb`](./04_data_quality_ouro.ipynb) | **Qualidade** | Asserções automatizadas via PySpark/Spark SQL em 4 dimensões (nulidade, unicidade, integridade referencial via *Left Anti Join* e domínio/pesos positivos), persistindo os resultados na tabela Delta `gold_auditoria_qualidade`. |
+| [`05_testes_performance_telemetria.ipynb`](./05_testes_performance_telemetria.ipynb) | **Telemetria** | Benchmark comparativo direto de latência de leitura (JSON Bruto na Camada Bronze com *fallback* para `bronze_openalex` vs. Grafo colunar na Camada Ouro), seleção de pesquisador-âncora com *fallback* Top-1 na Prata e geração de gráfico linear único. |
+| [`06_analise_e_visualizacao_grafos.ipynb`](./06_analise_e_visualizacao_grafos.ipynb) | **Visualização** | Materialização da tabela Delta `gold_coautorias` ($Autor \leftrightarrow Autor$), extração dos *Top 200 hubs*, detecção de comunidades via Modularidade de Louvain (`louvain_communities`), renderização interativa em Vis.js (*ForceAtlas2*) e exportação `.gexf`. |
 
 ---
 
 ## 🕸️ 5. Visualização e Análise de Redes Complexas
 
-A partir da Camada Ouro, é projetada a rede de colaboração científica entre pesquisadores de Inteligência Artificial:
-* **Detecção de Comunidades (Louvain):** Agrupamento automático dos polos de pesquisa (ex: grupos de pesquisa em IA Médica, Equidade Algorítmica e Modelos de Linguagem).
-* **Métricas Estruturais:** Cálculo de grau de centralidade (*Degree Centrality*) para mapear os *hubs* mais colaborativos.
+A partir da Camada Ouro, é projetada na tabela `gold_coautorias` a rede de colaboração científica entre pesquisadores de Inteligência Artificial:
+* **Detecção de Comunidades (Louvain):** Agrupamento automático dos polos de pesquisa com Modularidade de Louvain (`louvain_communities`).
+* **Métricas Estruturais:** Cálculo de grau de centralidade (*Degree Centrality*) para mapear os *Top 200 hubs* mais colaborativos.
 * **Explorador Interativo Web (Vis.js):** Interface com simulação de física de forças (*ForceAtlas2*), permitindo arrastar nós, aplicar zoom e inspecionar vizinhanças de coautoria em tempo real.
 * **Exportação Gephi:** Disponibilização da rede no formato `.gexf` para auditoria e análises topológicas avançadas.
 
@@ -137,12 +137,14 @@ A partir da Camada Ouro, é projetada a rede de colaboração científica entre 
 2. **Executar a Esteira Sequencialmente:**
    * Execute o notebook `01_ingestao_bronze.ipynb` para baixar a carga e criar a tabela Delta Bronze;
    * Execute os notebooks `02_transformacao_prata_autores.ipynb` e `02_transformacao_prata_citacoes.ipynb`;
-   * Execute o notebook `03_transformacao_ouro.ipynb` para estruturar vértices e arestas;
-   * Execute `04_data_quality_ouro.ipynb` e `05_testes_performance_telemetria.ipynb` para validar a qualidade e o benchmark;
-   * Execute `06_analise_e_visualizacao_grafos.ipynb` para renderizar o grafo interativo na célula do notebook.
+   * Execute o notebook `03_transformacao_ouro.ipynb` para estruturar e indexar (`ZORDER BY`) vértices e arestas;
+   * Execute `04_data_quality_ouro.ipynb` e `05_testes_performance_telemetria.ipynb` para validar a qualidade (`gold_auditoria_qualidade`) e reproduzir o benchmark;
+   * Execute `06_analise_e_visualizacao_grafos.ipynb` para persistir `gold_coautorias` e renderizar o grafo interativo na célula do notebook.
 
 ---
 
 ## 🎓 7. Contexto Acadêmico
 
 Este projeto compõe o Trabalho de Conclusão de Curso em **Ciência da Computação** da **Pontifícia Universidade Católica de Goiás (PUC Goiás)** sob orientação do **Prof. Me. Daniel Corrêa da Silva**.
+
+> **Estado de Referência:** Esta documentação reflete o *snapshot* oficial de **100.000 obras** fechado para entrega da monografia (`TCC - Final`). Novas alterações experimentais ou escalonamentos de volume ocorrerão após esta entrega.
