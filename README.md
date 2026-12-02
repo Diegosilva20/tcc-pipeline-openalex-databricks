@@ -100,7 +100,7 @@ O fluxo de processamento está modularizado em notebooks sequenciais encadeados 
 | Notebook | Camada | Descrição Técnica |
 | :--- | :---: | :--- |
 | [`00_exploracao_amostra.ipynb`](./00_exploracao_amostra.ipynb) | Laboratório | Inspeção da API REST do OpenAlex, teste de schema e definição de parâmetros de extração. |
-| [`01_ingestao_bronze.ipynb`](./01_ingestao_bronze.ipynb) | **Bronze** | Extração em micro-lotes de 5k registros com paginação via cursor (`133,5 reg/s`), expurgo do índice invertido, gravação em Volume Unity Catalog (`/Volumes/.../bronze_volume/raw_openalex`) e persistência na tabela Delta `bronze_openalex`. |
+| [`01_ingestao_bronze.ipynb`](./01_ingestao_bronze.ipynb) | **Bronze** | Extração parametrizada via `dbutils.widgets` (`incremental` ou `full`) em micro-lotes de 5k registros (`133,5 reg/s`), credenciais via Secrets/Env/Widget (zero chaves no código), expurgo do índice invertido, gravação em Volume Unity Catalog (`/Volumes/.../bronze_volume/raw_openalex`), checkpoint de cursor (`bronze_ingestao_checkpoint`) e consolidação idempotente via Delta `MERGE` em `bronze_openalex`. |
 | [`02_transformacao_prata_autores.ipynb`](./02_transformacao_prata_autores.ipynb) | **Prata** | Desaninhamento da matriz hierárquica `authorships` via `explode()`, tipagem (`work_id`, `author_id`, `author_name`, `author_position`), deduplicação e gravação na tabela `silver_authors_flattened`. |
 | [`02_transformacao_prata_citacoes.ipynb`](./02_transformacao_prata_citacoes.ipynb) | **Prata** | Desaninhamento do array `referenced_works`, expurgo de nulos e gravação na tabela relacional `silver_citations_flattened`. |
 | [`03_transformacao_ouro.ipynb`](./03_transformacao_ouro.ipynb) | **Ouro** | Consolidação do modelo matemático de redes: geração de `gold_vertices` (`Trabalho` e `Autor`) e `gold_arestas` (`Autoria` e `Citação`) com cálculo de peso de adjacência e otimização física (`OPTIMIZE ... ZORDER BY`). |
@@ -125,7 +125,7 @@ A partir da Camada Ouro, é projetada na tabela `gold_coautorias` a rede de cola
 ### Pré-requisitos:
 1. Workspace Databricks com suporte a **Unity Catalog** habilitado;
 2. Cluster com **Databricks Runtime 13.3 LTS+** ou ambiente **Serverless Compute**;
-3. Chave de API pública do OpenAlex (opcional para taxas elevadas de requisição).
+3. Chave de API do OpenAlex configurada via **Databricks Secrets** (escopo `openalex`, chave `api_key`), variável de ambiente (`OPENALEX_API_KEY`) ou *widget* `openalex_api_key` em tempo de execução (opcional para modo público).
 
 ### Passo a Passo:
 1. **Clonar o Repositório no Databricks:**
@@ -135,7 +135,7 @@ A partir da Camada Ouro, é projetada na tabela `gold_coautorias` a rede de cola
      https://github.com/Diegosilva20/tcc-pipeline-openalex-databricks.git
      ```
 2. **Executar a Esteira Sequencialmente:**
-   * Execute o notebook `01_ingestao_bronze.ipynb` para baixar a carga e criar a tabela Delta Bronze;
+   * Execute o notebook `01_ingestao_bronze.ipynb` escolhendo nos *widgets* `modo_carga` (`incremental` para continuar do último cursor via Delta `MERGE`, ou `full` para carga completa limpa) e os parâmetros desejados;
    * Execute os notebooks `02_transformacao_prata_autores.ipynb` e `02_transformacao_prata_citacoes.ipynb`;
    * Execute o notebook `03_transformacao_ouro.ipynb` para estruturar e indexar (`ZORDER BY`) vértices e arestas;
    * Execute `04_data_quality_ouro.ipynb` e `05_testes_performance_telemetria.ipynb` para validar a qualidade (`gold_auditoria_qualidade`) e reproduzir o benchmark;
